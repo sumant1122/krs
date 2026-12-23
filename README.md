@@ -1,10 +1,31 @@
 # krs
 
+[![CI](https://github.com/sumant1122/krs/actions/workflows/ci.yml/badge.svg)](https://github.com/sumant1122/krs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sumant1122/krs)](https://github.com/sumant1122/krs/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org)
+
 A lightweight, fast Kubernetes-inspired container orchestrator written in Rust.
 
 `krs` collapses Kubernetes' multi-process control plane into a single low-overhead binary (`krs-control`), replaces external `etcd` round-trips with an embedded revisioned state store (`redb` + in-memory watch cache), and pushes incremental pod assignments directly to worker nodes (`krs-agent`) over persistent framed TCP streams.
 
 On Linux, `krs-agent` embeds [`Nucleus`](https://github.com/sumant1122/Nucleus) (`nucleus-core`) **directly in-process** with zero extra daemon hop — giving you real namespaces, cgroups v2, OverlayFS, `pivot_root`, bridge networking, persistent bind-mount volumes, and automatic OCI image pulling from Docker Hub / GHCR via `oci-client`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["krsctl (CLI)"] -->|HTTP/JSON & SSE| API["krs-control (axum API)"]
+    API --> Store["krs-store (in-memory + redb)"]
+    Store -->|watch| Sched["Scheduler (bin-pack)"]
+    Store -->|watch| Ctrl["Deployment & Lease Controllers"]
+    Store -->|watch| Proxy["L4 Service Proxy"]
+    Store -->|push diff| Hub["Agent Hub (framed TCP)"]
+    Hub <-->|assignments / heartbeats / logs / exec| Agent["krs-agent"]
+    Agent --> RT["krs-runtime"]
+    RT --> Nucleus["Nucleus (in-process Linux engine)"]
+    RT --> OCI["OCI Image Puller (Docker Hub / GHCR)"]
+```
 
 ## Highlights
 
@@ -97,7 +118,9 @@ curl http://127.0.0.1:8088
 ```
 *(Prefix with `./target/release/` if running from a source build.)*
 
-See [ROADMAP.md](ROADMAP.md) for current caveats and upcoming v0.2 features.
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and branch workflow, [SECURITY.md](SECURITY.md) for security notes, and [ROADMAP.md](ROADMAP.md) for planned features.
 
 ## Tests & Benchmarks
 
@@ -108,4 +131,4 @@ cargo run --release -p krs-control --example bench
 
 ## License
 
-Dual-licensed under [MIT](LICENSE) or Apache-2.0.
+Licensed under the [Apache License, Version 2.0](LICENSE).
