@@ -33,51 +33,69 @@ ROADMAP.md         # Known caveats and planned features
 
 ## Quick Start (Linux with Nucleus)
 
-Requires Linux kernel 4.18+ (cgroups v2, OverlayFS), `libseccomp-dev`, `iproute2`, `iptables`, `util-linux`, and Rust 1.85+.
+Requires Linux kernel 4.18+ (cgroups v2, OverlayFS).
 
-**1. Install system dependencies (Ubuntu / Debian):**
+### Option 1: Download prebuilt release (no Rust needed)
+
+Install runtime packages (Ubuntu / Debian):
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  libseccomp2 iproute2 iptables util-linux curl
+```
+
+Download and extract the latest release (`x86_64` or `aarch64`):
+```bash
+VERSION=v0.1.0
+ARCH=$(uname -m) # x86_64 or aarch64
+curl -LO "https://github.com/sumant1122/krs/releases/download/${VERSION}/krs-${VERSION}-linux-${ARCH}.tar.gz"
+tar -xzf "krs-${VERSION}-linux-${ARCH}.tar.gz"
+cd "krs-${VERSION}-linux-${ARCH}"
+```
+
+Check host readiness and start `krs`:
+```bash
+sudo ./krsctl doctor
+sudo ./krsctl up --runtime nucleus
+```
+
+### Option 2: Build from source
+
+Requires Rust 1.85+ and `libseccomp-dev`:
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   build-essential pkg-config libseccomp-dev iproute2 iptables util-linux curl git
-```
 
-**2. Build:**
-```bash
 cargo build --release -p krs-control -p krs-cli
 cargo build --release -p krs-agent --features nucleus
-```
 
-**3. Check host readiness:**
-```bash
-./target/release/krsctl doctor
-```
-
-**4. Start control plane + local agent in one command:**
-```bash
+sudo ./target/release/krsctl doctor
 sudo ./target/release/krsctl up --runtime nucleus
 ```
-*(Or run `krs-control` and `sudo krs-agent --node-name linux-1 --runtime nucleus` in separate terminals for multi-node setups.)*
 
-**5. Deploy & interact (in another terminal):**
+*(For multi-node setups, run `krs-control` and `sudo krs-agent --node-name <name> --control-addr <control-ip>:9090 --runtime nucleus` separately.)*
+
+### Deploy & interact (in a second terminal)
+
 ```bash
 # Multi-document YAML: Deployment (nginx:alpine) + Service proxy on port 8088
-./target/release/krsctl apply -f examples/stack.yaml
-./target/release/krsctl get nodes
-./target/release/krsctl get pods
-./target/release/krsctl get services
+./krsctl apply -f examples/stack.yaml
+./krsctl get nodes
+./krsctl get pods
+./krsctl get services
 
 # Hit the round-robin Service proxy
 curl http://127.0.0.1:8088
 
 # Inspect, stream logs, exec, scale, clean up
-./target/release/krsctl describe deployment web
-./target/release/krsctl describe pod <pod-name>
-./target/release/krsctl logs -f <pod-name>
-./target/release/krsctl exec <pod-name> -- uname -a
-./target/release/krsctl scale web --replicas 4
-./target/release/krsctl delete service web-svc
-./target/release/krsctl delete deployment web
+./krsctl describe deployment web
+./krsctl describe pod <pod-name>
+./krsctl logs -f <pod-name>
+./krsctl exec <pod-name> -- uname -a
+./krsctl scale web --replicas 4
+./krsctl delete service web-svc
+./krsctl delete deployment web
 ```
+*(Prefix with `./target/release/` if running from a source build.)*
 
 See [ROADMAP.md](ROADMAP.md) for current caveats and upcoming v0.2 features.
 
