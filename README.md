@@ -4,65 +4,66 @@ A lightweight, fast Kubernetes-inspired container orchestrator written in Rust.
 
 `krs` collapses Kubernetes' multi-process control plane into a single low-overhead binary (`krs-control`), replaces external `etcd` round-trips with an embedded revisioned state store (`redb` + in-memory watch cache), and pushes incremental pod assignments directly to worker nodes (`krs-agent`) over persistent framed TCP streams.
 
-On Linux, `krs-agent` can embed [`Nucleus`](https://github.com/sumant1122/Nucleus) (`nucleus-core`) **directly in-process** with zero extra daemon hop — giving you real namespaces, cgroups v2, OverlayFS, `pivot_root`, bridge networking, and auto-pulled images.
+On Linux, `krs-agent` embeds [`Nucleus`](https://github.com/sumant1122/Nucleus) (`nucleus-core`) **directly in-process** with zero extra daemon hop — giving you real namespaces, cgroups v2, OverlayFS, `pivot_root`, bridge networking, and automatic OCI image pulling from Docker Hub / GHCR via `oci-client`.
 
 ## Highlights
 
-- **Fast single-binary control plane** (`krs-control`): `axum` REST/SSE API + event-driven least-allocated scheduler + `Deployment` & node-lease failover controllers + push-based agent hub.
+- **Fast single-binary control plane** (`krs-control`): `axum` REST/SSE API, event-driven least-allocated scheduler, `Deployment` controller with exponential failure backoff, node-lease failover, and a lightweight L4 TCP round-robin `Service` proxy.
 - **Embedded state store** (`krs-store`): lock-light in-memory hot cache with monotonic revisions, bounded watch replay ring buffer, and optional durable `redb` persistence.
-- **Pluggable `ContainerRuntime`** (`krs-runtime`):
-  - `mock`: instant in-memory simulation for fast dev & benchmarks.
-  - `process`: native OS processes (works on macOS & Linux).
-  - `nucleus` *(Linux, `--features nucleus`)*: real isolated Linux containers via `nucleus-core` (no daemon hop).
+- **In-process Linux runtime** (`krs-runtime`): embeds `nucleus-core` directly (no `docker`, `containerd`, or `runc` daemon), plus a built-in Rust OCI image puller (`oci-client`) for Docker Hub / GHCR images.
+- **Observability & probes**: container crash monitoring with restart policies, HTTP/TCP liveness & readiness probes, `krsctl logs`, and `krsctl exec`.
 - **Benchmark**: schedules **1,000 pods across 50 nodes in ~22 ms (~45k pods/sec)** in `--release` mode.
 
 ## Workspace Layout
 
 ```text
 crates/
-├── krs-core/      # Shared specs, statuses, watch events, wire protocol
+├── krs-core/      # Shared specs, statuses, Services, watch events, wire protocol
 ├── krs-store/     # In-memory revisioned store + optional redb persistence
-├── krs-runtime/   # ContainerRuntime trait: Mock, Process, Nucleus (Linux)
-├── krs-control/   # API server, scheduler, controllers, agent hub
+├── krs-runtime/   # ContainerRuntime trait: Nucleus (Linux) + OCI image puller
+├── krs-control/   # API server, scheduler, controllers, service proxy, agent hub
 ├── krs-agent/     # Worker node daemon
 └── krs-cli/       # krsctl CLI
 examples/
-└── demo.yaml      # Sample declarative Deployment manifest
+└── nginx.yaml     # Sample Deployment manifest (nginx:alpine)
+ROADMAP.md         # Known caveats and planned features
 ```
 
-## Quick Start
+## Quick Start (Linux with Nucleus)
 
-### macOS / Linux (process or mock runtime)
+Requires Linux kernel 4.18+ (cgroups v2, OverlayFS), `libseccomp-dev`, `iproute2`, `iptables`, `util-linux`, and Rust 1.85+.
 
+**Ubuntu / Debian dependencies:**
 ```bash
-# Terminal 1: control plane (add --data-file state.redb for persistence)
-cargo run -p krs-control
-
-# Terminal 2 & 3: worker agents
-cargo run -p krs-agent -- --node-name node-1 --runtime process
-cargo run -p krs-agent -- --node-name node-2 --runtime process
-
-# Terminal 4: CLI
-cargo run -p krs-cli -- apply -f examples/demo.yaml
-cargo run -p krs-cli -- get nodes
-cargo run -p krs-cli -- get pods
-cargo run -p krs-cli -- get deployments
-cargo run -p krs-cli -- scale demo --replicas 6
-cargo run -p krs-cli -- watch
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config libseccomp-dev iproute2 iptables util-linux curl git
 ```
 
-### Linux with Nucleus (real containers)
-
-Requires Linux kernel 4.18+ (cgroups v2, OverlayFS), `libseccomp-dev`, `iproute2`, `iptables`, and `util-linux`.
-
+**Build:**
 ```bash
-cargo build -p krs-control -p krs-cli
-cargo build -p krs-agent --features nucleus
-
-./target/debug/krs-control &
-sudo ./target/debug/krs-agent --node-name linux-1 --runtime nucleus &
-./target/debug/krsctl apply -f examples/demo.yaml
+cargo build --release -p krs-control -p krs-cli
+cargo build --release -p krs-agent --features nucleus
 ```
+
+**Run (3 terminals):**
+```bash
+# Terminal 1: control plane
+./target/release/krs-control --data-file state.redb
+
+# Terminal 2: worker agent (sudo required for namespaces/cgroups/networking)
+sudo ./target/release/krs-agent --node-name linux-1 --runtime nucleus
+
+# Terminal 3: CLI
+./target/release/krsctl get nodes
+./target/release/krsctl apply -f examples/nginx.yaml
+./target/release/krsctl get pods
+./target/release/krsctl logs <pod-name> --tail 20
+./target/release/krsctl scale web --replicas 4
+./target/release/krsctl watch
+./target/release/krsctl delete deployment web
+```
+
+See [ROADMAP.md](ROADMAP.md) for current caveats (such as `krsctl exec` / `nsenter --fork` on Ubuntu) and planned features.
 
 ## Tests & Benchmarks
 

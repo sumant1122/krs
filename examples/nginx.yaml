@@ -1,0 +1,10 @@
+kind: Deployment
+name: web
+replicas: 2
+labels:
+  app: web
+template:
+  image: nginx:alpine
+  resources:
+    cpu_millis: 200
+    memory_bytes: 134217728
