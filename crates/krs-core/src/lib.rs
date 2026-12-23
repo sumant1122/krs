@@ -191,6 +191,9 @@ pub struct PodSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    /// Bind mounts / named volumes in `source:destination[:ro]` format.
+    #[serde(default)]
+    pub volumes: Vec<String>,
     #[serde(default)]
     pub resources: Resources,
     #[serde(default)]

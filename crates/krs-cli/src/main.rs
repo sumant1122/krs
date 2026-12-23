@@ -38,7 +38,13 @@ enum Commands {
     /// Delete a Pod, Deployment, or Service.
     Delete {
         #[arg(value_enum)]
-        resource: DeleteResource,
+        resource: ResourceArg,
+        name: String,
+    },
+    /// Show detailed status and configuration for a resource.
+    Describe {
+        #[arg(value_enum)]
+        resource: ResourceArg,
         name: String,
     },
     /// Fetch logs from a running Pod.
@@ -69,7 +75,7 @@ enum GetResource {
 }
 
 #[derive(Debug, Clone, ValueEnum)]
-enum DeleteResource {
+enum ResourceArg {
     Pod,
     Deployment,
     Service,
@@ -92,19 +98,34 @@ async fn main() -> Result<()> {
         Commands::Apply { file } => {
             let content = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading manifest {}", file.display()))?;
-            let manifest: Manifest = if file.extension().and_then(|s| s.to_str()) == Some("json") {
-                serde_json::from_str(&content)?
-            } else {
-                serde_yaml::from_str(&content)?
-            };
-            let resp = client
-                .post(format!("{base}/v1/apply"))
-                .json(&manifest)
-                .send()
-                .await?
-                .error_for_status()?;
-            let body: serde_json::Value = resp.json().await?;
-            println!("{}", serde_json::to_string_pretty(&body)?);
+            let manifests: Vec<Manifest> =
+                if file.extension().and_then(|s| s.to_str()) == Some("json") {
+                    vec![serde_json::from_str(&content)?]
+                } else {
+                    let mut list = Vec::new();
+                    for doc in serde_yaml::Deserializer::from_str(&content) {
+                        let val = serde_yaml::Value::deserialize(doc)?;
+                        if val.is_null() {
+                            continue;
+                        }
+                        let m: Manifest = serde_yaml::from_value(val)?;
+                        list.push(m);
+                    }
+                    list
+                };
+            if manifests.is_empty() {
+                anyhow::bail!("no manifests found in {}", file.display());
+            }
+            for manifest in manifests {
+                let resp = client
+                    .post(format!("{base}/v1/apply"))
+                    .json(&manifest)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let body: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            }
         }
         Commands::Get { resource } => match resource {
             GetResource::Nodes => {
@@ -203,13 +224,45 @@ async fn main() -> Result<()> {
         }
         Commands::Delete { resource, name } => {
             let path = match resource {
-                DeleteResource::Pod => format!("{base}/v1/pods/{name}"),
-                DeleteResource::Deployment => format!("{base}/v1/deployments/{name}"),
-                DeleteResource::Service => format!("{base}/v1/services/{name}"),
+                ResourceArg::Pod => format!("{base}/v1/pods/{name}"),
+                ResourceArg::Deployment => format!("{base}/v1/deployments/{name}"),
+                ResourceArg::Service => format!("{base}/v1/services/{name}"),
             };
             client.delete(path).send().await?.error_for_status()?;
             println!("deleted {resource:?} '{name}'");
         }
+        Commands::Describe { resource, name } => match resource {
+            ResourceArg::Pod => {
+                let p: Pod = client
+                    .get(format!("{base}/v1/pods/{name}"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                print_pod_details(&p);
+            }
+            ResourceArg::Deployment => {
+                let d: Deployment = client
+                    .get(format!("{base}/v1/deployments/{name}"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                print_deployment_details(&d);
+            }
+            ResourceArg::Service => {
+                let s: Service = client
+                    .get(format!("{base}/v1/services/{name}"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                print_service_details(&s);
+            }
+        },
         Commands::Logs { name, tail } => {
             let text = client
                 .get(format!("{base}/v1/pods/{name}/logs?tail={tail}"))
@@ -254,4 +307,105 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn format_labels(labels: &std::collections::BTreeMap<String, String>) -> String {
+    if labels.is_empty() {
+        "<none>".to_string()
+    } else {
+        labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn print_pod_details(p: &Pod) {
+    println!("Name:           {}", p.meta.name);
+    println!("UID:            {}", p.meta.uid);
+    println!("Revision:       {}", p.meta.revision);
+    println!(
+        "Owner:          {}",
+        p.meta.owner_deployment.as_deref().unwrap_or("<none>")
+    );
+    println!("Labels:         {}", format_labels(&p.meta.labels));
+    println!("Phase:          {:?}", p.status.phase);
+    println!("Ready:          {}", if p.status.ready { "yes" } else { "no" });
+    println!("Restarts:       {}", p.status.restart_count);
+    println!(
+        "Node:           {}",
+        p.status.node_name.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Pod IP:         {}",
+        p.status.pod_ip.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Container ID:   {}",
+        p.status.container_id.as_deref().unwrap_or("-")
+    );
+    if let Some(ref msg) = p.status.message {
+        println!("Message:        {msg}");
+    }
+    println!("Image:          {}", p.spec.image);
+    if !p.spec.command.is_empty() {
+        println!("Command:        {:?}", p.spec.command);
+    }
+    if !p.spec.args.is_empty() {
+        println!("Args:           {:?}", p.spec.args);
+    }
+    println!(
+        "Resources:      cpu={}m, mem={}MiB",
+        p.spec.resources.cpu_millis,
+        p.spec.resources.memory_bytes / (1024 * 1024)
+    );
+    println!("Restart Policy: {:?}", p.spec.restart_policy);
+    if !p.spec.ports.is_empty() {
+        let ps = p
+            .spec
+            .ports
+            .iter()
+            .map(|pt| format!("{}:{}/{}", pt.host_port, pt.container_port, pt.protocol))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Ports:          {ps}");
+    }
+    if !p.spec.volumes.is_empty() {
+        println!("Volumes:        {}", p.spec.volumes.join(", "));
+    }
+    if let Some(ref lp) = p.spec.liveness_probe {
+        println!("Liveness:       {lp:?}");
+    }
+    if let Some(ref rp) = p.spec.readiness_probe {
+        println!("Readiness:      {rp:?}");
+    }
+}
+
+fn print_deployment_details(d: &Deployment) {
+    println!("Name:           {}", d.meta.name);
+    println!("UID:            {}", d.meta.uid);
+    println!("Revision:       {}", d.meta.revision);
+    println!("Labels:         {}", format_labels(&d.meta.labels));
+    println!(
+        "Replicas:       {} desired | {} active | {} ready | {} pending",
+        d.replicas, d.status.replicas, d.status.ready_replicas, d.status.pending_replicas
+    );
+    println!("Image:          {}", d.template.image);
+    println!(
+        "Resources:      cpu={}m, mem={}MiB",
+        d.template.resources.cpu_millis,
+        d.template.resources.memory_bytes / (1024 * 1024)
+    );
+    if !d.template.volumes.is_empty() {
+        println!("Volumes:        {}", d.template.volumes.join(", "));
+    }
+}
+
+fn print_service_details(s: &Service) {
+    println!("Name:           {}", s.meta.name);
+    println!("UID:            {}", s.meta.uid);
+    println!("Revision:       {}", s.meta.revision);
+    println!("Selector:       {}", format_labels(&s.selector));
+    println!("Port:           {} -> {}", s.port, s.target_port);
 }

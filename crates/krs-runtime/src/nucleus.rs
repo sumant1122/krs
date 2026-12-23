@@ -108,6 +108,15 @@ impl NucleusRuntime {
             })
             .collect();
 
+        // Ensure host directories exist for absolute bind-mount sources.
+        for vol in &spec.volumes {
+            if let Some((src, _)) = vol.split_once(':') {
+                if src.starts_with('/') {
+                    let _ = std::fs::create_dir_all(src);
+                }
+            }
+        }
+
         ContainerConfig {
             name,
             image: local_image,
@@ -123,7 +132,7 @@ impl NucleusRuntime {
             network_options: NetworkOptions::default(),
             ip: None,
             ports,
-            volumes: Vec::new(),
+            volumes: spec.volumes.clone(),
             created_at: 0,
         }
     }

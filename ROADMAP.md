@@ -31,10 +31,10 @@ Living backlog of known issues encountered during testing and features planned f
 ## Planned Features (Hobbyist-Friendly Small Clusters)
 
 ### High Priority (DX & Daily Usability)
-- [ ] **Multi-document YAML (`---`)** in `krsctl apply -f` so an entire app (`Deployment` + `Service`) can live in one file.
-- [ ] **`krsctl describe <pod|deployment|service>`** showing events, status messages, restart count, probes, and container ID.
+- [x] ~~**Multi-document YAML (`---`)**~~ in `krsctl apply -f` so an entire app (`Deployment` + `Service`) can live in one file.
+- [x] ~~**`krsctl describe <pod|deployment|service>`**~~ showing events, status messages, restart count, probes, and container ID.
 - [ ] **Live log streaming (`krsctl logs -f <pod>`)** instead of one-shot tail.
-- [ ] **Persistent volumes (bind mounts / named host dirs)** mapped to `Nucleus`'s `ContainerConfig.volumes` so stateful apps (Postgres, Redis, SQLite) survive restarts.
+- [x] ~~**Persistent volumes (bind mounts / named host dirs)**~~ mapped to `Nucleus`'s `ContainerConfig.volumes` so stateful apps (Postgres, Redis, SQLite) survive restarts.
 - [ ] **Rolling updates on `Deployment`** — hash `PodSpec` and replace pods incrementally when image/env/command changes instead of leaving old pods running.
 - [ ] **`krsctl doctor`** — verify host kernel version, cgroups v2, OverlayFS, `libseccomp`, `ip`, `iptables`, and `nsenter`.
 - [ ] **Single-command local runner (`krs dev` / `krs up`)** — spin up `krs-control` + a local `krs-agent` in one command.
