@@ -9,6 +9,8 @@ use parking_lot::Mutex;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
+pub mod oci;
+
 #[cfg(all(feature = "nucleus", target_os = "linux"))]
 pub mod nucleus;
 #[cfg(all(feature = "nucleus", target_os = "linux"))]

@@ -5,12 +5,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use krs_core::{KrsError, PodSpec, Result};
 use nucleus_core::{
-    create_container, destroy_container, exec_command, get_container_state, get_nucleus_log_dir,
-    is_container_alive, list_containers, parse_port_mapping, pull_image_with, resolve_image_path,
-    start_container, stop_container, ContainerConfig, NetworkOptions, NetworkPolicy,
+    create_container, destroy_container, exec_command, get_container_state, get_nucleus_data_dir,
+    get_nucleus_log_dir, is_container_alive, list_containers, parse_port_mapping, pull_image_with,
+    resolve_image_path, start_container, stop_container, ContainerConfig, NetworkOptions,
+    NetworkPolicy,
 };
 use parking_lot::Mutex;
 
+use crate::oci::{ensure_oci_image, ImageDefaults};
 use crate::{ContainerHandle, ContainerRuntime, ContainerState, ContainerSummary, ExecOutput};
 
 /// Handle `nucleus-core`'s `/proc/self/exe` re-exec subcommands (`internal-child`,
@@ -57,20 +59,39 @@ impl NucleusRuntime {
         format!("{mib}m")
     }
 
-    fn spec_to_config(name: String, spec: &PodSpec) -> ContainerConfig {
-        let image = if spec.image.is_empty() {
-            "alpine".to_string()
+    fn spec_to_config(
+        name: String,
+        local_image: String,
+        defaults: &ImageDefaults,
+        spec: &PodSpec,
+    ) -> ContainerConfig {
+        let mut command = Vec::new();
+        if !spec.command.is_empty() {
+            command.extend(spec.command.iter().cloned());
+            command.extend(spec.args.iter().cloned());
+        } else if !defaults.entrypoint.is_empty() || !defaults.cmd.is_empty() {
+            command.extend(defaults.entrypoint.iter().cloned());
+            if !spec.args.is_empty() {
+                command.extend(spec.args.iter().cloned());
+            } else {
+                command.extend(defaults.cmd.iter().cloned());
+            }
         } else {
-            spec.image.clone()
-        };
-
-        let mut command = spec.command.clone();
-        command.extend(spec.args.iter().cloned());
-        if command.is_empty() {
             command = vec!["/bin/sh".into(), "-c".into(), "sleep 3600".into()];
         }
 
-        let env = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        // Start with image ENV defaults, then let PodSpec env override them.
+        let mut env_map: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for kv in &defaults.env {
+            if let Some((k, v)) = kv.split_once('=') {
+                env_map.insert(k.to_string(), v.to_string());
+            }
+        }
+        for (k, v) in &spec.env {
+            env_map.insert(k.clone(), v.clone());
+        }
+        let env = env_map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
 
         let cpus = if spec.resources.cpu_millis > 0 {
             Some(spec.resources.cpu_millis as f64 / 1000.0)
@@ -89,10 +110,10 @@ impl NucleusRuntime {
 
         ContainerConfig {
             name,
-            image,
+            image: local_image,
             command,
             env,
-            workdir: None,
+            workdir: defaults.working_dir.clone().filter(|s| !s.is_empty() && s != "/"),
             memory: Self::format_memory(spec.resources.memory_bytes),
             cpus,
             pids_limit: Some(128),
@@ -106,20 +127,49 @@ impl NucleusRuntime {
             created_at: 0,
         }
     }
+
+    fn is_oci_ref(image: &str) -> bool {
+        image.contains('/') || image.contains(':') || image.contains('@')
+    }
 }
 
 #[async_trait]
 impl ContainerRuntime for NucleusRuntime {
     async fn start(&self, pod_uid: &str, spec: &PodSpec) -> Result<ContainerHandle> {
         let name = Self::container_name(pod_uid);
-        let config = Self::spec_to_config(name.clone(), spec);
+        let raw_image = if spec.image.is_empty() {
+            "alpine".to_string()
+        } else {
+            spec.image.clone()
+        };
+
+        // Resolve image: use OCI registry puller for Docker Hub / GHCR / tagged refs,
+        // or Nucleus's built-in distro puller for bare names (falling back to OCI).
+        let (local_image, defaults) = if Self::is_oci_ref(&raw_image) {
+            let images_dir = get_nucleus_data_dir().join("images");
+            let pulled = ensure_oci_image(&raw_image, &images_dir).await?;
+            (pulled.local_name, pulled.defaults)
+        } else if resolve_image_path(&raw_image).is_some() {
+            (raw_image, ImageDefaults::default())
+        } else {
+            let img_clone = raw_image.clone();
+            let built_in_ok = tokio::task::spawn_blocking(move || pull_image_with(&img_clone, false))
+                .await
+                .map_err(|e| KrsError::Runtime(format!("nucleus pull join error: {e}")))?
+                .is_ok();
+            if built_in_ok {
+                (raw_image, ImageDefaults::default())
+            } else {
+                let images_dir = get_nucleus_data_dir().join("images");
+                let pulled = ensure_oci_image(&raw_image, &images_dir).await?;
+                (pulled.local_name, pulled.defaults)
+            }
+        };
+
+        let config = Self::spec_to_config(name.clone(), local_image, &defaults, spec);
         let name_for_task = name.clone();
 
         let state = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            // Auto-pull the image if Nucleus doesn't have it locally yet.
-            if resolve_image_path(&config.image).is_none() {
-                pull_image_with(&config.image, false)?;
-            }
             // Ensure clean slate if a stale config with the same name exists.
             let _ = destroy_container(&name_for_task);
             create_container(&config)?;

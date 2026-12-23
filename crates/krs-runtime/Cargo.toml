@@ -11,8 +11,13 @@ nucleus = ["dep:nucleus-core"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+flate2.workspace = true
 krs-core.workspace = true
+oci-client.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
