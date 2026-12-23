@@ -9,6 +9,11 @@ use parking_lot::Mutex;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
+#[cfg(all(feature = "nucleus", target_os = "linux"))]
+pub mod nucleus;
+#[cfg(all(feature = "nucleus", target_os = "linux"))]
+pub use nucleus::NucleusRuntime;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
     pub id: String,

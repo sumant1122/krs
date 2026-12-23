@@ -11,6 +11,8 @@ use tracing::info;
 enum RuntimeKind {
     Mock,
     Process,
+    #[cfg(all(feature = "nucleus", target_os = "linux"))]
+    Nucleus,
 }
 
 #[derive(Parser)]
@@ -37,8 +39,17 @@ struct Args {
     memory_mib: u64,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    #[cfg(all(feature = "nucleus", target_os = "linux"))]
+    krs_runtime::nucleus::maybe_run_internal_subcommand();
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -55,6 +66,11 @@ async fn main() -> anyhow::Result<()> {
         RuntimeKind::Process => {
             info!("using native OS ProcessRuntime");
             Arc::new(ProcessRuntime::new())
+        }
+        #[cfg(all(feature = "nucleus", target_os = "linux"))]
+        RuntimeKind::Nucleus => {
+            info!("using Linux NucleusRuntime (nucleus-core)");
+            Arc::new(krs_runtime::NucleusRuntime::new())
         }
     };
 
