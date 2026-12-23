@@ -1,0 +1,369 @@
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn new_uid() -> String {
+    Uuid::new_v4().to_string()
+}
+
+#[derive(Debug, Error)]
+pub enum KrsError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+    #[error("invalid manifest or spec: {0}")]
+    Invalid(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("runtime error: {0}")]
+    Runtime(String),
+    #[error("network/protocol error: {0}")]
+    Protocol(String),
+}
+
+pub type Result<T> = std::result::Result<T, KrsError>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceMeta {
+    pub name: String,
+    #[serde(default = "new_uid")]
+    pub uid: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub owner_deployment: Option<String>,
+    #[serde(default = "now_millis")]
+    pub created_at_ms: u64,
+}
+
+impl ResourceMeta {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            uid: new_uid(),
+            revision: 0,
+            labels: BTreeMap::new(),
+            owner_deployment: None,
+            created_at_ms: now_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resources {
+    /// CPU in millicores (1000 = 1 core).
+    #[serde(default)]
+    pub cpu_millis: u64,
+    /// Memory in bytes.
+    #[serde(default)]
+    pub memory_bytes: u64,
+}
+
+impl Resources {
+    pub const fn new(cpu_millis: u64, memory_bytes: u64) -> Self {
+        Self {
+            cpu_millis,
+            memory_bytes,
+        }
+    }
+
+    pub fn fits_within(&self, available: &Resources) -> bool {
+        self.cpu_millis <= available.cpu_millis && self.memory_bytes <= available.memory_bytes
+    }
+
+    pub fn saturating_sub(&self, other: &Resources) -> Resources {
+        Resources {
+            cpu_millis: self.cpu_millis.saturating_sub(other.cpu_millis),
+            memory_bytes: self.memory_bytes.saturating_sub(other.memory_bytes),
+        }
+    }
+
+    pub fn add(&self, other: &Resources) -> Resources {
+        Resources {
+            cpu_millis: self.cpu_millis.saturating_add(other.cpu_millis),
+            memory_bytes: self.memory_bytes.saturating_add(other.memory_bytes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NodeState {
+    Ready,
+    NotReady,
+}
+
+impl Default for NodeState {
+    fn default() -> Self {
+        Self::Ready
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Node {
+    pub meta: ResourceMeta,
+    pub address: String,
+    pub capacity: Resources,
+    pub state: NodeState,
+    pub last_heartbeat_ms: u64,
+}
+
+impl Node {
+    pub fn new(name: impl Into<String>, address: impl Into<String>, capacity: Resources) -> Self {
+        Self {
+            meta: ResourceMeta::new(name),
+            address: address.into(),
+            capacity,
+            state: NodeState::Ready,
+            last_heartbeat_ms: now_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RestartPolicy {
+    Always,
+    OnFailure,
+    Never,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self::Always
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodSpec {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub resources: Resources,
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PodPhase {
+    Pending,
+    Scheduled,
+    Running,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+impl Default for PodPhase {
+    fn default() -> Self {
+        Self::Pending
+    }
+}
+
+impl PodPhase {
+    pub fn is_active(&self) -> bool {
+        matches!(self, PodPhase::Pending | PodPhase::Scheduled | PodPhase::Running)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, PodPhase::Succeeded | PodPhase::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodStatus {
+    pub phase: PodPhase,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub scheduled_at_ms: Option<u64>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pod {
+    pub meta: ResourceMeta,
+    pub spec: PodSpec,
+    #[serde(default)]
+    pub status: PodStatus,
+}
+
+impl Pod {
+    pub fn new(name: impl Into<String>, spec: PodSpec) -> Self {
+        Self {
+            meta: ResourceMeta::new(name),
+            spec,
+            status: PodStatus {
+                phase: PodPhase::Pending,
+                updated_at_ms: now_millis(),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeploymentStatus {
+    pub replicas: u32,
+    pub ready_replicas: u32,
+    pub pending_replicas: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Deployment {
+    pub meta: ResourceMeta,
+    pub replicas: u32,
+    pub template: PodSpec,
+    #[serde(default)]
+    pub status: DeploymentStatus,
+}
+
+impl Deployment {
+    pub fn new(name: impl Into<String>, replicas: u32, template: PodSpec) -> Self {
+        Self {
+            meta: ResourceMeta::new(name),
+            replicas,
+            template,
+            status: DeploymentStatus::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ResourceKind {
+    Node,
+    Pod,
+    Deployment,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EventKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum ResourceObject {
+    Node(Node),
+    Pod(Pod),
+    Deployment(Deployment),
+}
+
+impl ResourceObject {
+    pub fn kind(&self) -> ResourceKind {
+        match self {
+            ResourceObject::Node(_) => ResourceKind::Node,
+            ResourceObject::Pod(_) => ResourceKind::Pod,
+            ResourceObject::Deployment(_) => ResourceKind::Deployment,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            ResourceObject::Node(n) => &n.meta.name,
+            ResourceObject::Pod(p) => &p.meta.name,
+            ResourceObject::Deployment(d) => &d.meta.name,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            ResourceObject::Node(n) => n.meta.revision,
+            ResourceObject::Pod(p) => p.meta.revision,
+            ResourceObject::Deployment(d) => d.meta.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchEvent {
+    pub revision: u64,
+    pub kind: EventKind,
+    pub object: ResourceObject,
+}
+
+/// Declarative YAML/JSON manifest accepted by `krsctl apply -f`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum Manifest {
+    Pod {
+        name: String,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+        spec: PodSpec,
+    },
+    Deployment {
+        name: String,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+        replicas: u32,
+        template: PodSpec,
+    },
+}
+
+/// Messages sent from `krs-agent` -> `krs-control` over the framed TCP/UDS stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentMessage {
+    Register {
+        node_name: String,
+        address: String,
+        capacity: Resources,
+    },
+    Heartbeat {
+        node_name: String,
+        timestamp_ms: u64,
+    },
+    PodStatusUpdate {
+        pod_name: String,
+        phase: PodPhase,
+        container_id: Option<String>,
+        message: Option<String>,
+    },
+}
+
+/// Messages pushed from `krs-control` -> `krs-agent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlMessage {
+    Registered {
+        node_name: String,
+        heartbeat_interval_ms: u64,
+    },
+    /// Full or incremental desired assignment for this node.
+    SyncPods {
+        pods: Vec<Pod>,
+    },
+    AssignPod {
+        pod: Pod,
+    },
+    RemovePod {
+        pod_name: String,
+    },
+}

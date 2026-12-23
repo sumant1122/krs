@@ -1,0 +1,12 @@
+kind: Deployment
+name: demo
+replicas: 3
+labels:
+  app: demo
+template:
+  image: demo:local
+  command: ["sh"]
+  args: ["-c", "sleep 3600"]
+  resources:
+    cpu_millis: 100
+    memory_bytes: 67108864

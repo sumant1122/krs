@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/krs-core",
+    "crates/krs-store",
+    "crates/krs-runtime",
+    "crates/krs-control",
+    "crates/krs-agent",
+    "crates/krs-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.7"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+parking_lot = "0.12"
+redb = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "signal", "io-util", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+krs-core = { path = "crates/krs-core" }
+krs-store = { path = "crates/krs-store" }
+krs-runtime = { path = "crates/krs-runtime" }
+krs-control = { path = "crates/krs-control" }
