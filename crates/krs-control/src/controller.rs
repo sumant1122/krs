@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use krs_core::{now_millis, DeploymentStatus, NodeState, Pod, PodPhase, ResourceObject};
+use krs_core::{
+    now_millis, DeploymentStatus, NodeState, Pod, PodPhase, ResourceObject, SPEC_HASH_LABEL,
+};
 use krs_store::Store;
 use parking_lot::Mutex;
 use tokio::sync::broadcast::error::RecvError;
@@ -110,31 +112,84 @@ pub fn reconcile_deployment_with_backoff(
         .collect();
     active.sort_by(|a, b| a.meta.created_at_ms.cmp(&b.meta.created_at_ms));
 
+    let desired_hash = dep.template.spec_hash();
     let desired = dep.replicas as usize;
+
+    let spawn_one = |store: &Store| {
+        let suffix = &Uuid::new_v4().to_string()[..8];
+        let mut pod = Pod::new(format!("{dep_name}-{suffix}"), dep.template.clone());
+        pod.meta.owner_deployment = Some(dep_name.to_string());
+        for (k, v) in &dep.meta.labels {
+            pod.meta.labels.insert(k.clone(), v.clone());
+        }
+        pod.meta
+            .labels
+            .insert(SPEC_HASH_LABEL.to_string(), desired_hash.clone());
+        if let Err(e) = store.put_pod(pod) {
+            warn!(deployment = %dep_name, error = %e, "failed to create pod");
+        }
+    };
+
     let current = active.len();
+    let allowed = backoff.map(|b| b.can_create(dep_name, now)).unwrap_or(true);
 
     if current < desired {
-        let allowed = backoff.map(|b| b.can_create(dep_name, now)).unwrap_or(true);
         if allowed {
-            let to_create = desired - current;
-            for _ in 0..to_create {
-                let suffix = &Uuid::new_v4().to_string()[..8];
-                let mut pod = Pod::new(format!("{dep_name}-{suffix}"), dep.template.clone());
-                pod.meta.owner_deployment = Some(dep_name.to_string());
-                for (k, v) in &dep.meta.labels {
-                    pod.meta.labels.insert(k.clone(), v.clone());
-                }
-                if let Err(e) = store.put_pod(pod) {
-                    warn!(deployment = %dep_name, error = %e, "failed to create pod");
-                }
+            for _ in 0..(desired - current) {
+                spawn_one(store);
             }
         }
     } else if current > desired {
-        let to_delete = current - desired;
-        for pod in active.into_iter().rev().take(to_delete) {
-            if let Err(e) = store.delete_pod(&pod.meta.name) {
-                warn!(deployment = %dep_name, pod = %pod.meta.name, error = %e, "failed to delete pod");
+        // Prefer deleting outdated pods first when scaling down / completing a rollout.
+        let outdated_active: Vec<&Pod> = active
+            .iter()
+            .filter(|p| p.meta.labels.get(SPEC_HASH_LABEL).map(String::as_str) != Some(&desired_hash))
+            .collect();
+        let up_to_date_ready = active
+            .iter()
+            .filter(|p| {
+                p.meta.labels.get(SPEC_HASH_LABEL).map(String::as_str) == Some(&desired_hash)
+                    && p.status.phase == PodPhase::Running
+                    && p.status.ready
+            })
+            .count();
+
+        if !outdated_active.is_empty() && current == desired + 1 && up_to_date_ready == 0 {
+            // Surge pod is still starting up — wait for it to become Ready before evicting an old pod.
+        } else {
+            let to_delete = current - desired;
+            let mut deleted = 0usize;
+            for pod in outdated_active.iter().rev() {
+                if deleted >= to_delete {
+                    break;
+                }
+                if let Err(e) = store.delete_pod(&pod.meta.name) {
+                    warn!(deployment = %dep_name, pod = %pod.meta.name, error = %e, "failed to delete pod");
+                }
+                deleted += 1;
             }
+            if deleted < to_delete {
+                for pod in active.iter().rev() {
+                    if deleted >= to_delete {
+                        break;
+                    }
+                    if pod.meta.labels.get(SPEC_HASH_LABEL).map(String::as_str) == Some(&desired_hash) {
+                        if let Err(e) = store.delete_pod(&pod.meta.name) {
+                            warn!(deployment = %dep_name, pod = %pod.meta.name, error = %e, "failed to delete pod");
+                        }
+                        deleted += 1;
+                    }
+                }
+            }
+        }
+    } else if desired > 0 && allowed {
+        // current == desired: check for outdated pods and perform a 1-surge rolling update.
+        let has_outdated = active
+            .iter()
+            .any(|p| p.meta.labels.get(SPEC_HASH_LABEL).map(String::as_str) != Some(&desired_hash));
+        if has_outdated {
+            info!(deployment = %dep_name, new_hash = %desired_hash, "rolling update: spawning surge pod");
+            spawn_one(store);
         }
     }
 
@@ -285,5 +340,71 @@ mod tests {
 
         backoff.record_healthy("web");
         assert!(backoff.can_create("web", 0));
+    }
+
+    #[test]
+    fn rolling_update_replaces_outdated_pods_zero_downtime() {
+        use krs_core::{Deployment, PodSpec};
+
+        let store = Store::in_memory();
+        let dep = Deployment::new(
+            "api",
+            1,
+            PodSpec {
+                image: "nginx:1.26".into(),
+                ..Default::default()
+            },
+        );
+        store.put_deployment(dep).unwrap();
+        reconcile_deployment(&store, "api");
+
+        let pods = store.list_pods();
+        assert_eq!(pods.len(), 1);
+        let old_name = pods[0].meta.name.clone();
+        store
+            .update_pod(&old_name, |p| {
+                p.status.phase = PodPhase::Running;
+                p.status.ready = true;
+                true
+            })
+            .unwrap();
+
+        // Update deployment image -> triggers surge pod.
+        store
+            .update_deployment("api", |d| {
+                d.template.image = "nginx:alpine".into();
+                true
+            })
+            .unwrap();
+        reconcile_deployment(&store, "api");
+
+        let pods = store.list_pods();
+        assert_eq!(pods.len(), 2, "surge pod should be created alongside old pod");
+        let new_name = pods
+            .iter()
+            .find(|p| p.meta.name != old_name)
+            .unwrap()
+            .meta
+            .name
+            .clone();
+
+        // Before new pod is ready, old pod stays alive.
+        reconcile_deployment(&store, "api");
+        assert!(store.get_pod(&old_name).is_some());
+
+        // Once new pod is Running + Ready, old pod is removed.
+        store
+            .update_pod(&new_name, |p| {
+                p.status.phase = PodPhase::Running;
+                p.status.ready = true;
+                true
+            })
+            .unwrap();
+        reconcile_deployment(&store, "api");
+
+        let final_pods = store.list_pods();
+        assert_eq!(final_pods.len(), 1);
+        assert_eq!(final_pods[0].meta.name, new_name);
+        assert_eq!(final_pods[0].spec.image, "nginx:alpine");
     }
 }

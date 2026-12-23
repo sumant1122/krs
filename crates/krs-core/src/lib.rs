@@ -204,6 +204,52 @@ pub struct PodSpec {
     pub readiness_probe: Option<Probe>,
 }
 
+impl PodSpec {
+    /// Deterministic hex hash of this spec, used by `DeploymentController` to detect
+    /// template changes and perform rolling updates.
+    pub fn spec_hash(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // FNV-1a-style deterministic mixing over fields in fixed order (BTreeMap is sorted).
+        fn mix_str(h: &mut impl Hasher, s: &str) {
+            s.len().hash(h);
+            s.as_bytes().hash(h);
+        }
+        mix_str(&mut h, &self.image);
+        self.command.len().hash(&mut h);
+        for c in &self.command {
+            mix_str(&mut h, c);
+        }
+        self.args.len().hash(&mut h);
+        for a in &self.args {
+            mix_str(&mut h, a);
+        }
+        self.env.len().hash(&mut h);
+        for (k, v) in &self.env {
+            mix_str(&mut h, k);
+            mix_str(&mut h, v);
+        }
+        self.ports.len().hash(&mut h);
+        for p in &self.ports {
+            p.host_port.hash(&mut h);
+            p.container_port.hash(&mut h);
+            mix_str(&mut h, &p.protocol);
+        }
+        self.volumes.len().hash(&mut h);
+        for v in &self.volumes {
+            mix_str(&mut h, v);
+        }
+        self.resources.cpu_millis.hash(&mut h);
+        self.resources.memory_bytes.hash(&mut h);
+        format!("{:?}", self.restart_policy).hash(&mut h);
+        format!("{:?}", self.liveness_probe).hash(&mut h);
+        format!("{:?}", self.readiness_probe).hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+}
+
+pub const SPEC_HASH_LABEL: &str = "krs.spec_hash";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PodPhase {
     Pending,

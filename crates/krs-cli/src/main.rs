@@ -47,11 +47,13 @@ enum Commands {
         resource: ResourceArg,
         name: String,
     },
-    /// Fetch logs from a running Pod.
+    /// Fetch logs from a running Pod (use -f to follow).
     Logs {
         name: String,
         #[arg(long, default_value_t = 100)]
         tail: usize,
+        #[arg(short = 'f', long)]
+        follow: bool,
     },
     /// Execute a command inside a running Pod.
     Exec {
@@ -63,6 +65,26 @@ enum Commands {
     Watch {
         #[arg(long, default_value_t = 0)]
         since: u64,
+    },
+    /// Check host requirements for running krs + Nucleus on Linux.
+    Doctor,
+    /// Start krs-control and a local krs-agent together in one terminal.
+    Up {
+        /// Node name advertised by the local agent.
+        #[arg(long, default_value = "local-1")]
+        node_name: String,
+        /// Container runtime backend passed to krs-agent (nucleus, process, mock).
+        #[arg(long, default_value = "nucleus")]
+        runtime: String,
+        /// Optional path to redb persistent state file.
+        #[arg(long, default_value = "state.redb")]
+        data_file: PathBuf,
+        /// HTTP API listen address for krs-control.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        http_addr: String,
+        /// Agent hub listen address for krs-control.
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        agent_addr: String,
     },
 }
 
@@ -263,15 +285,63 @@ async fn main() -> Result<()> {
                 print_service_details(&s);
             }
         },
-        Commands::Logs { name, tail } => {
-            let text = client
-                .get(format!("{base}/v1/pods/{name}/logs?tail={tail}"))
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            print!("{text}");
+        Commands::Logs { name, tail, follow } => {
+            if !follow {
+                let text = client
+                    .get(format!("{base}/v1/pods/{name}/logs?tail={tail}"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                print!("{text}");
+            } else {
+                let mut seen_len = 0usize;
+                let mut prev_text = String::new();
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                            let resp = match client
+                                .get(format!("{base}/v1/pods/{name}/logs?tail={tail}"))
+                                .send()
+                                .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => continue,
+                            };
+                            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                                eprintln!("\npod '{name}' was deleted");
+                                break;
+                            }
+                            if !resp.status().is_success() {
+                                continue;
+                            }
+                            let text = resp.text().await.unwrap_or_default();
+                            if text.starts_with(&prev_text) && text.len() >= seen_len {
+                                let delta = &text[seen_len..];
+                                if !delta.is_empty() {
+                                    print!("{delta}");
+                                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                                }
+                            } else if text != prev_text {
+                                // Log rotated/tailed window shifted; print lines after overlap.
+                                let new_lines: Vec<&str> = text.lines().collect();
+                                let old_lines: Vec<&str> = prev_text.lines().collect();
+                                let overlap = (0..=old_lines.len().min(new_lines.len()))
+                                    .rev()
+                                    .find(|&k| old_lines[old_lines.len() - k..] == new_lines[..k])
+                                    .unwrap_or(0);
+                                for line in &new_lines[overlap..] {
+                                    println!("{line}");
+                                }
+                            }
+                            seen_len = text.len();
+                            prev_text = text;
+                        }
+                    }
+                }
+            }
         }
         Commands::Exec { name, command } => {
             let res: ExecApiResponse = client
@@ -304,9 +374,191 @@ async fn main() -> Result<()> {
                 print!("{}", String::from_utf8_lossy(&bytes));
             }
         }
+        Commands::Doctor => {
+            run_doctor();
+        }
+        Commands::Up {
+            node_name,
+            runtime,
+            data_file,
+            http_addr,
+            agent_addr,
+        } => {
+            run_up(node_name, runtime, data_file, http_addr, agent_addr).await?;
+        }
     }
 
     Ok(())
+}
+
+fn find_sibling_binary(name: &str) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locating krsctl binary")?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("krsctl has no parent directory"))?;
+    let candidate = dir.join(name);
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    anyhow::bail!(
+        "could not find '{name}' next to krsctl ({}). Build it first with:\n  cargo build --release -p krs-control -p krs-cli\n  cargo build --release -p krs-agent --features nucleus",
+        candidate.display()
+    )
+}
+
+async fn run_up(
+    node_name: String,
+    runtime: String,
+    data_file: PathBuf,
+    http_addr: String,
+    agent_addr: String,
+) -> Result<()> {
+    let control_bin = find_sibling_binary("krs-control")?;
+    let agent_bin = find_sibling_binary("krs-agent")?;
+
+    println!("Starting krs-control ({http_addr}, agent hub {agent_addr})...");
+    let mut control = tokio::process::Command::new(&control_bin)
+        .args([
+            "--http-addr",
+            &http_addr,
+            "--agent-addr",
+            &agent_addr,
+            "--data-file",
+            data_file.to_string_lossy().as_ref(),
+        ])
+        .spawn()
+        .with_context(|| format!("starting {}", control_bin.display()))?;
+
+    // Wait briefly for /healthz to come up.
+    let client = reqwest::Client::new();
+    let health_url = format!("http://{http_addr}/healthz");
+    for _ in 0..30 {
+        if let Ok(r) = client.get(&health_url).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    println!("Starting krs-agent (node={node_name}, runtime={runtime})...");
+    let mut agent = tokio::process::Command::new(&agent_bin)
+        .args([
+            "--node-name",
+            &node_name,
+            "--control-addr",
+            &agent_addr,
+            "--runtime",
+            &runtime,
+        ])
+        .spawn()
+        .with_context(|| format!("starting {}", agent_bin.display()))?;
+
+    println!("krs is up! In another terminal run:\n  krsctl apply -f examples/stack.yaml\nPress Ctrl+C to stop.");
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!("\nShutting down krs-agent and krs-control...");
+        }
+        status = agent.wait() => {
+            eprintln!("krs-agent exited: {status:?}");
+        }
+        status = control.wait() => {
+            eprintln!("krs-control exited: {status:?}");
+        }
+    }
+
+    let _ = agent.start_kill();
+    let _ = control.start_kill();
+    let _ = agent.wait().await;
+    let _ = control.wait().await;
+    Ok(())
+}
+
+fn check_cmd(cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn run_doctor() {
+    println!("krs doctor");
+    println!("----------");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let is_linux = os == "linux";
+    println!(
+        "{} OS/arch: {os}/{arch}{}",
+        if is_linux { "[ok]" } else { "[warn]" },
+        if is_linux {
+            ""
+        } else {
+            " (Nucleus requires Linux; use process/mock on macOS)"
+        }
+    );
+
+    if is_linux {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_else(|_| "unknown".into());
+        println!("[ok] Kernel: {}", kernel.trim());
+
+        let cgroup_v2 = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+        println!(
+            "{} cgroups v2: {}",
+            if cgroup_v2 { "[ok]" } else { "[fail]" },
+            if cgroup_v2 { "enabled" } else { "not detected" }
+        );
+
+        let overlay = std::fs::read_to_string("/proc/filesystems")
+            .map(|s| s.contains("overlay"))
+            .unwrap_or(false);
+        println!(
+            "{} OverlayFS: {}",
+            if overlay { "[ok]" } else { "[warn]" },
+            if overlay { "available" } else { "not listed in /proc/filesystems" }
+        );
+
+        for tool in [("ip", &["-V"][..]), ("iptables", &["--version"][..]), ("nsenter", &["--version"][..])] {
+            let ok = check_cmd(tool.0, tool.1);
+            println!(
+                "{} {}: {}",
+                if ok { "[ok]" } else { "[fail]" },
+                tool.0,
+                if ok { "found" } else { "missing from PATH" }
+            );
+        }
+
+        let seccomp = check_cmd("pkg-config", &["--exists", "libseccomp"]);
+        println!(
+            "{} libseccomp-dev: {}",
+            if seccomp { "[ok]" } else { "[warn]" },
+            if seccomp { "found (build ready)" } else { "not found via pkg-config (needed to compile --features nucleus)" }
+        );
+
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        println!(
+            "{} Privileges: {}",
+            if is_root { "[ok]" } else { "[warn]" },
+            if is_root { "running as root" } else { "not root (use sudo for krs-agent --runtime nucleus)" }
+        );
+    }
+
+    for bin in ["krs-control", "krs-agent"] {
+        let found = find_sibling_binary(bin).is_ok();
+        println!(
+            "{} sibling binary '{bin}': {}",
+            if found { "[ok]" } else { "[warn]" },
+            if found { "found" } else { "not found next to krsctl" }
+        );
+    }
 }
 
 fn format_labels(labels: &std::collections::BTreeMap<String, String>) -> String {
