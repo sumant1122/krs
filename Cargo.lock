@@ -1325,7 +1325,7 @@ dependencies = [
 [[package]]
 name = "nucleus-api"
 version = "0.5.0"
-source = "git+https://github.com/sumant1122/Nucleus?rev=a6c0065c#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
+source = "git+https://github.com/sumant1122/Nucleus?rev=7390c8e#7390c8e7cc7a2b0c2ea444efba57396a50dc9c7f"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1337,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "nucleus-core"
 version = "0.5.0"
-source = "git+https://github.com/sumant1122/Nucleus?rev=a6c0065c#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
+source = "git+https://github.com/sumant1122/Nucleus?rev=7390c8e#7390c8e7cc7a2b0c2ea444efba57396a50dc9c7f"
 dependencies = [
  "anyhow",
  "caps",

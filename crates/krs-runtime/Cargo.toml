@@ -22,4 +22,4 @@ tokio.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nucleus-core = { git = "https://github.com/sumant1122/Nucleus", rev = "a6c0065c", optional = true }
+nucleus-core = { git = "https://github.com/sumant1122/Nucleus", rev = "7390c8e", optional = true }

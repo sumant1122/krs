@@ -5,9 +5,8 @@ Living backlog of known issues encountered during testing and features planned f
 ## Known Caveats & Bugs
 
 ### Upstream (`sumant1122/Nucleus`)
-- [ ] **`krsctl exec` fails with `nsenter: unrecognized option '--fork'`**
-  - Encountered on Ubuntu (`krs-dev` Linux 7.2.12 aarch64, `util-linux`).
-  - The full RPC round-trip (`krsctl` → `krs-control` → `krs-agent` → `nucleus_core::exec_command`) works; the flag passed by `Nucleus`'s `exec_command` needs fixing upstream, then bump the pinned `rev` in `crates/krs-runtime/Cargo.toml`.
+- [x] ~~**`krsctl exec` fails with `nsenter: unrecognized option '--fork'`**~~
+  - Fixed upstream in `sumant1122/Nucleus` (`7390c8e`) by removing the invalid `--fork` flag (util-linux `nsenter` forks by default) and bumped the pinned `rev` in `crates/krs-runtime/Cargo.toml`. Verified live inside `krs-dev` against `nginx:alpine`.
 - [ ] **Loopback host-port forwarding (`127.0.0.1:<host_port>`)**
   - `curl http://127.0.0.1:8088` did not connect to a DNAT-mapped `Nucleus` container port without `route_localnet`.
   - Workaround: reach containers via their pod IP (`10.0.0.x:port`) or via a `krs` `Service` manifest (TCP round-robin proxy on `127.0.0.1:<service.port>`).
