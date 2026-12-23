@@ -18,6 +18,14 @@ pub use nucleus::NucleusRuntime;
 pub struct ContainerHandle {
     pub id: String,
     pub pid: Option<u32>,
+    pub ip: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,18 +45,28 @@ pub struct ContainerSummary {
 
 /// Pluggable container runtime abstraction.
 ///
-/// v0.1 ships with:
+/// Ships with:
 /// - `MockRuntime`: instant in-memory simulation for fast dev and benchmarking.
 /// - `ProcessRuntime`: spawns real OS processes (works natively on macOS and Linux).
-///
-/// A future Linux backend (`containerd` gRPC or direct OCI `youki`/`runc`) implements
-/// this same trait without changing `krs-agent` or `krs-control`.
+/// - `NucleusRuntime` (`--features nucleus`, Linux): embeds `nucleus-core` in-process.
 #[async_trait]
 pub trait ContainerRuntime: Send + Sync {
     async fn start(&self, pod_uid: &str, spec: &PodSpec) -> Result<ContainerHandle>;
     async fn stop(&self, id: &str, grace_period: Duration) -> Result<()>;
     async fn status(&self, id: &str) -> Result<ContainerState>;
     async fn list(&self) -> Result<Vec<ContainerSummary>>;
+
+    async fn logs(&self, id: &str, _tail_lines: usize) -> Result<String> {
+        Err(KrsError::Runtime(format!(
+            "logs not supported by this runtime for container '{id}'"
+        )))
+    }
+
+    async fn exec(&self, id: &str, _command: &[String]) -> Result<ExecOutput> {
+        Err(KrsError::Runtime(format!(
+            "exec not supported by this runtime for container '{id}'"
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -82,7 +100,11 @@ impl ContainerRuntime for MockRuntime {
                 state: ContainerState::Running,
             },
         );
-        Ok(ContainerHandle { id, pid: None })
+        Ok(ContainerHandle {
+            id,
+            pid: None,
+            ip: Some("127.0.0.1".to_string()),
+        })
     }
 
     async fn stop(&self, id: &str, _grace_period: Duration) -> Result<()> {
@@ -173,7 +195,11 @@ impl ContainerRuntime for ProcessRuntime {
                 last_state: ContainerState::Running,
             },
         );
-        Ok(ContainerHandle { id, pid })
+        Ok(ContainerHandle {
+            id,
+            pid,
+            ip: Some("127.0.0.1".to_string()),
+        })
     }
 
     async fn stop(&self, id: &str, _grace_period: Duration) -> Result<()> {

@@ -10,7 +10,6 @@ axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 krs-core.workspace = true
-krs-runtime.workspace = true
 krs-store.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

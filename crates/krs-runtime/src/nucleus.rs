@@ -5,13 +5,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use krs_core::{KrsError, PodSpec, Result};
 use nucleus_core::{
-    create_container, destroy_container, get_container_state, is_container_alive, list_containers,
-    pull_image_with, resolve_image_path, start_container, stop_container, ContainerConfig,
-    NetworkOptions, NetworkPolicy,
+    create_container, destroy_container, exec_command, get_container_state, get_nucleus_log_dir,
+    is_container_alive, list_containers, parse_port_mapping, pull_image_with, resolve_image_path,
+    start_container, stop_container, ContainerConfig, NetworkOptions, NetworkPolicy,
 };
 use parking_lot::Mutex;
 
-use crate::{ContainerHandle, ContainerRuntime, ContainerState, ContainerSummary};
+use crate::{ContainerHandle, ContainerRuntime, ContainerState, ContainerSummary, ExecOutput};
 
 /// Handle `nucleus-core`'s `/proc/self/exe` re-exec subcommands (`internal-child`,
 /// `internal-reaper`) when embedded directly inside a host daemon such as `krs-agent`.
@@ -78,6 +78,15 @@ impl NucleusRuntime {
             None
         };
 
+        let ports = spec
+            .ports
+            .iter()
+            .filter_map(|p| {
+                let raw = format!("{}:{}/{}", p.host_port, p.container_port, p.protocol);
+                parse_port_mapping(&raw).ok()
+            })
+            .collect();
+
         ContainerConfig {
             name,
             image,
@@ -92,7 +101,7 @@ impl NucleusRuntime {
             network: NetworkPolicy::Open,
             network_options: NetworkOptions::default(),
             ip: None,
-            ports: Vec::new(),
+            ports,
             volumes: Vec::new(),
             created_at: 0,
         }
@@ -130,6 +139,11 @@ impl ContainerRuntime for NucleusRuntime {
                 Some(state.pid as u32)
             } else {
                 None
+            },
+            ip: if state.ip.is_empty() {
+                None
+            } else {
+                Some(state.ip)
             },
         })
     }
@@ -191,5 +205,39 @@ impl ContainerRuntime for NucleusRuntime {
                 }
             })
             .collect())
+    }
+
+    async fn logs(&self, id: &str, tail_lines: usize) -> Result<String> {
+        let log_path = get_nucleus_log_dir().join(format!("{id}.log"));
+        let content = tokio::fs::read_to_string(&log_path)
+            .await
+            .map_err(|e| KrsError::Runtime(format!("read log {}: {e}", log_path.display())))?;
+        if tail_lines == 0 {
+            return Ok(content);
+        }
+        let lines: Vec<&str> = content.lines().collect();
+        let start = lines.len().saturating_sub(tail_lines);
+        let mut out = lines[start..].join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    async fn exec(&self, id: &str, command: &[String]) -> Result<ExecOutput> {
+        let name = id.to_string();
+        let cmd = command.to_vec();
+        let res = tokio::task::spawn_blocking(move || {
+            exec_command(&name, &cmd, &[], None, Some(30), Some(1024 * 1024))
+        })
+            .await
+            .map_err(|e| KrsError::Runtime(format!("nucleus exec join error: {e}")))?
+            .map_err(|e| KrsError::Runtime(format!("nucleus exec '{id}': {e:#}")))?;
+
+        Ok(ExecOutput {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+        })
     }
 }

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use krs_core::{
-    Deployment, EventKind, KrsError, Node, Pod, ResourceObject, Result, WatchEvent,
+    Deployment, EventKind, KrsError, Node, Pod, ResourceObject, Result, Service, WatchEvent,
 };
 use parking_lot::RwLock;
 use redb::{Database, ReadableTable, TableDefinition};
@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 const NODES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 const PODS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pods");
 const DEPLOYMENTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("deployments");
+const SERVICES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("services");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const REV_KEY: &str = "revision";
 
@@ -24,6 +25,7 @@ struct InnerState {
     nodes: BTreeMap<String, Node>,
     pods: BTreeMap<String, Pod>,
     deployments: BTreeMap<String, Deployment>,
+    services: BTreeMap<String, Service>,
     history: VecDeque<WatchEvent>,
 }
 
@@ -76,6 +78,9 @@ impl Store {
                     .open_table(DEPLOYMENTS_TABLE)
                     .map_err(|e| KrsError::Storage(e.to_string()))?;
                 let _ = write_txn
+                    .open_table(SERVICES_TABLE)
+                    .map_err(|e| KrsError::Storage(e.to_string()))?;
+                let _ = write_txn
                     .open_table(META_TABLE)
                     .map_err(|e| KrsError::Storage(e.to_string()))?;
             }
@@ -126,6 +131,16 @@ impl Store {
                 let dep: Deployment = serde_json::from_slice(v.value())
                     .map_err(|e| KrsError::Storage(format!("decode deployment: {e}")))?;
                 state.deployments.insert(k.value().to_string(), dep);
+            }
+
+            let svcs = read_txn
+                .open_table(SERVICES_TABLE)
+                .map_err(|e| KrsError::Storage(e.to_string()))?;
+            for entry in svcs.iter().map_err(|e| KrsError::Storage(e.to_string()))? {
+                let (k, v) = entry.map_err(|e| KrsError::Storage(e.to_string()))?;
+                let svc: Service = serde_json::from_slice(v.value())
+                    .map_err(|e| KrsError::Storage(format!("decode service: {e}")))?;
+                state.services.insert(k.value().to_string(), svc);
             }
         }
 
@@ -476,6 +491,64 @@ impl Store {
                 revision: rev,
                 kind: EventKind::Deleted,
                 object: ResourceObject::Deployment(removed.clone()),
+            },
+        );
+        Ok(Some(removed))
+    }
+
+    // ---- Services ----
+
+    pub fn put_service(&self, mut svc: Service) -> Result<Service> {
+        let mut guard = self.inner.write();
+        guard.revision += 1;
+        let rev = guard.revision;
+        svc.meta.revision = rev;
+        let kind = if guard.services.contains_key(&svc.meta.name) {
+            EventKind::Modified
+        } else {
+            EventKind::Added
+        };
+        if self.db.is_some() {
+            let bytes =
+                serde_json::to_vec(&svc).map_err(|e| KrsError::Storage(e.to_string()))?;
+            self.persist_put(SERVICES_TABLE, &svc.meta.name, &bytes, rev)?;
+        }
+        guard.services.insert(svc.meta.name.clone(), svc.clone());
+        self.record_event(
+            &mut guard,
+            WatchEvent {
+                revision: rev,
+                kind,
+                object: ResourceObject::Service(svc.clone()),
+            },
+        );
+        Ok(svc)
+    }
+
+    pub fn get_service(&self, name: &str) -> Option<Service> {
+        self.inner.read().services.get(name).cloned()
+    }
+
+    pub fn list_services(&self) -> Vec<Service> {
+        self.inner.read().services.values().cloned().collect()
+    }
+
+    pub fn delete_service(&self, name: &str) -> Result<Option<Service>> {
+        let mut guard = self.inner.write();
+        let Some(removed) = guard.services.remove(name) else {
+            return Ok(None);
+        };
+        guard.revision += 1;
+        let rev = guard.revision;
+        if self.db.is_some() {
+            self.persist_delete(SERVICES_TABLE, name, rev)?;
+        }
+        self.record_event(
+            &mut guard,
+            WatchEvent {
+                revision: rev,
+                kind: EventKind::Deleted,
+                object: ResourceObject::Service(removed.clone()),
             },
         );
         Ok(Some(removed))

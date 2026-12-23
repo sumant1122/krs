@@ -146,6 +146,40 @@ impl Default for RestartPolicy {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortMapping {
+    pub host_port: u16,
+    pub container_port: u16,
+    #[serde(default = "default_tcp")]
+    pub protocol: String,
+}
+
+fn default_tcp() -> String {
+    "tcp".to_string()
+}
+
+fn default_probe_interval() -> u64 {
+    5
+}
+
+fn default_failure_threshold() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Probe {
+    /// Optional HTTP GET URL (e.g. "http://127.0.0.1:8080/healthz").
+    #[serde(default)]
+    pub http_get: Option<String>,
+    /// Optional TCP port on the container/pod IP to connect-check.
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
+    #[serde(default = "default_probe_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "default_failure_threshold")]
+    pub failure_threshold: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PodSpec {
     #[serde(default)]
     pub image: String,
@@ -156,11 +190,15 @@ pub struct PodSpec {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
-    pub ports: Vec<u16>,
+    pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub resources: Resources,
     #[serde(default)]
     pub restart_policy: RestartPolicy,
+    #[serde(default)]
+    pub liveness_probe: Option<Probe>,
+    #[serde(default)]
+    pub readiness_probe: Option<Probe>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +230,12 @@ impl PodPhase {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PodStatus {
     pub phase: PodPhase,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub restart_count: u32,
+    #[serde(default)]
+    pub pod_ip: Option<String>,
     #[serde(default)]
     pub node_name: Option<String>,
     #[serde(default)]
@@ -255,11 +299,48 @@ impl Deployment {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Service {
+    pub meta: ResourceMeta,
+    #[serde(default)]
+    pub selector: BTreeMap<String, String>,
+    /// Local port exposed by the control-plane lightweight L4 round-robin proxy.
+    pub port: u16,
+    /// Target port on backing Ready pods.
+    pub target_port: u16,
+}
+
+impl Service {
+    pub fn new(
+        name: impl Into<String>,
+        selector: BTreeMap<String, String>,
+        port: u16,
+        target_port: u16,
+    ) -> Self {
+        Self {
+            meta: ResourceMeta::new(name),
+            selector,
+            port,
+            target_port,
+        }
+    }
+
+    pub fn matches_pod(&self, pod: &Pod) -> bool {
+        if self.selector.is_empty() {
+            return false;
+        }
+        self.selector
+            .iter()
+            .all(|(k, v)| pod.meta.labels.get(k) == Some(v))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ResourceKind {
     Node,
     Pod,
     Deployment,
+    Service,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +356,7 @@ pub enum ResourceObject {
     Node(Node),
     Pod(Pod),
     Deployment(Deployment),
+    Service(Service),
 }
 
 impl ResourceObject {
@@ -283,6 +365,7 @@ impl ResourceObject {
             ResourceObject::Node(_) => ResourceKind::Node,
             ResourceObject::Pod(_) => ResourceKind::Pod,
             ResourceObject::Deployment(_) => ResourceKind::Deployment,
+            ResourceObject::Service(_) => ResourceKind::Service,
         }
     }
 
@@ -291,6 +374,7 @@ impl ResourceObject {
             ResourceObject::Node(n) => &n.meta.name,
             ResourceObject::Pod(p) => &p.meta.name,
             ResourceObject::Deployment(d) => &d.meta.name,
+            ResourceObject::Service(s) => &s.meta.name,
         }
     }
 
@@ -299,6 +383,7 @@ impl ResourceObject {
             ResourceObject::Node(n) => n.meta.revision,
             ResourceObject::Pod(p) => p.meta.revision,
             ResourceObject::Deployment(d) => d.meta.revision,
+            ResourceObject::Service(s) => s.meta.revision,
         }
     }
 }
@@ -327,9 +412,16 @@ pub enum Manifest {
         replicas: u32,
         template: PodSpec,
     },
+    Service {
+        name: String,
+        #[serde(default)]
+        selector: BTreeMap<String, String>,
+        port: u16,
+        target_port: u16,
+    },
 }
 
-/// Messages sent from `krs-agent` -> `krs-control` over the framed TCP/UDS stream.
+/// Messages sent from `krs-agent` -> `krs-control` over the framed TCP stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentMessage {
     Register {
@@ -344,8 +436,28 @@ pub enum AgentMessage {
     PodStatusUpdate {
         pod_name: String,
         phase: PodPhase,
+        #[serde(default)]
+        ready: Option<bool>,
+        #[serde(default)]
+        restart_count: Option<u32>,
+        #[serde(default)]
+        pod_ip: Option<String>,
         container_id: Option<String>,
         message: Option<String>,
+    },
+    LogsResponse {
+        req_id: String,
+        content: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    ExecResponse {
+        req_id: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        #[serde(default)]
+        error: Option<String>,
     },
 }
 
@@ -365,5 +477,15 @@ pub enum ControlMessage {
     },
     RemovePod {
         pod_name: String,
+    },
+    GetLogs {
+        req_id: String,
+        pod_name: String,
+        tail_lines: usize,
+    },
+    Exec {
+        req_id: String,
+        pod_name: String,
+        command: Vec<String>,
     },
 }

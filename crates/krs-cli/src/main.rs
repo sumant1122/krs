@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
-use krs_core::{Deployment, Manifest, Node, Pod};
+use krs_core::{Deployment, Manifest, Node, Pod, Service};
+use serde::Deserialize;
 
 #[derive(Parser)]
 #[command(name = "krsctl", about = "CLI for the krs lightweight container orchestrator")]
@@ -18,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Apply a YAML or JSON manifest (Pod or Deployment).
+    /// Apply a YAML or JSON manifest (Pod, Deployment, or Service).
     Apply {
         #[arg(short = 'f', long)]
         file: PathBuf,
@@ -34,11 +35,23 @@ enum Commands {
         #[arg(long)]
         replicas: u32,
     },
-    /// Delete a Pod or Deployment.
+    /// Delete a Pod, Deployment, or Service.
     Delete {
         #[arg(value_enum)]
         resource: DeleteResource,
         name: String,
+    },
+    /// Fetch logs from a running Pod.
+    Logs {
+        name: String,
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+    },
+    /// Execute a command inside a running Pod.
+    Exec {
+        name: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Stream live cluster watch events (SSE).
     Watch {
@@ -52,12 +65,21 @@ enum GetResource {
     Nodes,
     Pods,
     Deployments,
+    Services,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
 enum DeleteResource {
     Pod,
     Deployment,
+    Service,
+}
+
+#[derive(Deserialize)]
+struct ExecApiResponse {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
 }
 
 #[tokio::main]
@@ -112,12 +134,18 @@ async fn main() -> Result<()> {
                     .error_for_status()?
                     .json()
                     .await?;
-                println!("{:<28} {:<12} {:<18} {:<18}", "NAME", "PHASE", "NODE", "CONTAINER");
+                println!(
+                    "{:<24} {:<10} {:<7} {:<9} {:<14} {:<12} {:<16}",
+                    "NAME", "PHASE", "READY", "RESTARTS", "IP", "NODE", "CONTAINER"
+                );
                 for p in pods {
                     println!(
-                        "{:<28} {:<12} {:<18} {:<18}",
+                        "{:<24} {:<10} {:<7} {:<9} {:<14} {:<12} {:<16}",
                         p.meta.name,
                         format!("{:?}", p.status.phase),
+                        if p.status.ready { "yes" } else { "no" },
+                        p.status.restart_count,
+                        p.status.pod_ip.unwrap_or_else(|| "-".into()),
                         p.status.node_name.unwrap_or_else(|| "-".into()),
                         p.status.container_id.unwrap_or_else(|| "-".into())
                     );
@@ -139,6 +167,25 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            GetResource::Services => {
+                let svcs: Vec<Service> = client
+                    .get(format!("{base}/v1/services"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                println!("{:<20} {:<8} {:<12} {:<24}", "NAME", "PORT", "TARGET_PORT", "SELECTOR");
+                for s in svcs {
+                    let sel = s
+                        .selector
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!("{:<20} {:<8} {:<12} {:<24}", s.meta.name, s.port, s.target_port, sel);
+                }
+            }
         },
         Commands::Scale { name, replicas } => {
             let dep: Deployment = client
@@ -158,9 +205,39 @@ async fn main() -> Result<()> {
             let path = match resource {
                 DeleteResource::Pod => format!("{base}/v1/pods/{name}"),
                 DeleteResource::Deployment => format!("{base}/v1/deployments/{name}"),
+                DeleteResource::Service => format!("{base}/v1/services/{name}"),
             };
             client.delete(path).send().await?.error_for_status()?;
             println!("deleted {resource:?} '{name}'");
+        }
+        Commands::Logs { name, tail } => {
+            let text = client
+                .get(format!("{base}/v1/pods/{name}/logs?tail={tail}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            print!("{text}");
+        }
+        Commands::Exec { name, command } => {
+            let res: ExecApiResponse = client
+                .post(format!("{base}/v1/pods/{name}/exec"))
+                .json(&serde_json::json!({ "command": command }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if !res.stdout.is_empty() {
+                print!("{}", res.stdout);
+            }
+            if !res.stderr.is_empty() {
+                eprint!("{}", res.stderr);
+            }
+            if res.exit_code != 0 {
+                std::process::exit(res.exit_code);
+            }
         }
         Commands::Watch { since } => {
             let resp = client

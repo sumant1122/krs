@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use krs_core::{
     now_millis, AgentMessage, ControlMessage, EventKind, Node, NodeState, PodPhase, ResourceObject,
@@ -8,16 +9,31 @@ use krs_store::Store;
 use parking_lot::Mutex;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::protocol::{read_frame, write_frame};
 
 type AgentSender = mpsc::UnboundedSender<ControlMessage>;
 
+pub struct LogsReply {
+    pub content: String,
+    pub error: Option<String>,
+}
+
+pub struct ExecReply {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct AgentHub {
     senders: Arc<Mutex<HashMap<String, AgentSender>>>,
+    pending_logs: Arc<Mutex<HashMap<String, oneshot::Sender<LogsReply>>>>,
+    pending_exec: Arc<Mutex<HashMap<String, oneshot::Sender<ExecReply>>>>,
 }
 
 impl AgentHub {
@@ -25,9 +41,75 @@ impl AgentHub {
         Self::default()
     }
 
-    pub fn send_to(&self, node_name: &str, msg: ControlMessage) {
+    pub fn send_to(&self, node_name: &str, msg: ControlMessage) -> bool {
         if let Some(tx) = self.senders.lock().get(node_name) {
-            let _ = tx.send(msg);
+            tx.send(msg).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub async fn request_logs(
+        &self,
+        node_name: &str,
+        pod_name: String,
+        tail_lines: usize,
+    ) -> Result<LogsReply, String> {
+        let req_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_logs.lock().insert(req_id.clone(), tx);
+
+        if !self.send_to(
+            node_name,
+            ControlMessage::GetLogs {
+                req_id: req_id.clone(),
+                pod_name,
+                tail_lines,
+            },
+        ) {
+            self.pending_logs.lock().remove(&req_id);
+            return Err(format!("agent '{node_name}' is not connected"));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err("agent closed logs request".into()),
+            Err(_) => {
+                self.pending_logs.lock().remove(&req_id);
+                Err("logs request timed out".into())
+            }
+        }
+    }
+
+    pub async fn request_exec(
+        &self,
+        node_name: &str,
+        pod_name: String,
+        command: Vec<String>,
+    ) -> Result<ExecReply, String> {
+        let req_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_exec.lock().insert(req_id.clone(), tx);
+
+        if !self.send_to(
+            node_name,
+            ControlMessage::Exec {
+                req_id: req_id.clone(),
+                pod_name,
+                command,
+            },
+        ) {
+            self.pending_exec.lock().remove(&req_id);
+            return Err(format!("agent '{node_name}' is not connected"));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(35), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err("agent closed exec request".into()),
+            Err(_) => {
+                self.pending_exec.lock().remove(&req_id);
+                Err("exec request timed out".into())
+            }
         }
     }
 
@@ -175,6 +257,9 @@ async fn handle_agent_connection(
             AgentMessage::PodStatusUpdate {
                 pod_name,
                 phase,
+                ready,
+                restart_count,
+                pod_ip,
                 container_id,
                 message,
             } => {
@@ -185,6 +270,17 @@ async fn handle_agent_connection(
                         return false;
                     }
                     p.status.phase = phase;
+                    if let Some(r) = ready {
+                        p.status.ready = r;
+                    } else if phase != PodPhase::Running {
+                        p.status.ready = false;
+                    }
+                    if let Some(rc) = restart_count {
+                        p.status.restart_count = rc;
+                    }
+                    if pod_ip.is_some() {
+                        p.status.pod_ip = pod_ip.clone();
+                    }
                     if container_id.is_some() {
                         p.status.container_id = container_id.clone();
                     }
@@ -197,6 +293,31 @@ async fn handle_agent_connection(
                     p.status.updated_at_ms = now;
                     true
                 });
+            }
+            AgentMessage::LogsResponse {
+                req_id,
+                content,
+                error,
+            } => {
+                if let Some(tx) = hub.pending_logs.lock().remove(&req_id) {
+                    let _ = tx.send(LogsReply { content, error });
+                }
+            }
+            AgentMessage::ExecResponse {
+                req_id,
+                exit_code,
+                stdout,
+                stderr,
+                error,
+            } => {
+                if let Some(tx) = hub.pending_exec.lock().remove(&req_id) {
+                    let _ = tx.send(ExecReply {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        error,
+                    });
+                }
             }
             AgentMessage::Register { .. } => {}
         }

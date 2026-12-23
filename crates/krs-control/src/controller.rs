@@ -1,13 +1,74 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use krs_core::{now_millis, DeploymentStatus, NodeState, Pod, PodPhase, ResourceObject};
 use krs_store::Store;
+use parking_lot::Mutex;
 use tokio::sync::broadcast::error::RecvError;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const BASE_BACKOFF_MS: u64 = 1_000;
+const MAX_BACKOFF_MS: u64 = 30_000;
+
+#[derive(Default, Clone, Copy)]
+struct BackoffState {
+    consecutive_failures: u32,
+    next_retry_ms: u64,
+    last_seen_failed_rev: u64,
+}
+
+#[derive(Default)]
+pub struct FailureBackoff {
+    inner: Mutex<HashMap<String, BackoffState>>,
+}
+
+impl FailureBackoff {
+    pub fn record_failure(&self, dep_name: &str, pod_rev: u64, now_ms: u64) {
+        let mut map = self.inner.lock();
+        let entry = map.entry(dep_name.to_string()).or_default();
+        if pod_rev <= entry.last_seen_failed_rev {
+            return;
+        }
+        entry.last_seen_failed_rev = pod_rev;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = (entry.consecutive_failures.saturating_sub(1)).min(5);
+        let delay = (BASE_BACKOFF_MS.saturating_mul(1u64 << shift)).min(MAX_BACKOFF_MS);
+        entry.next_retry_ms = now_ms.saturating_add(delay);
+        debug!(deployment = %dep_name, failures = entry.consecutive_failures, delay_ms = delay, "backed off replacement pod creation");
+    }
+
+    pub fn record_healthy(&self, dep_name: &str) {
+        let mut map = self.inner.lock();
+        if let Some(entry) = map.get_mut(dep_name) {
+            entry.consecutive_failures = 0;
+            entry.next_retry_ms = 0;
+        }
+    }
+
+    pub fn can_create(&self, dep_name: &str, now_ms: u64) -> bool {
+        let map = self.inner.lock();
+        match map.get(dep_name) {
+            Some(entry) => now_ms >= entry.next_retry_ms,
+            None => true,
+        }
+    }
+
+    pub fn clear(&self, dep_name: &str) {
+        self.inner.lock().remove(dep_name);
+    }
+}
 
 /// Reconcile a single deployment's active pods to match `dep.replicas`.
 pub fn reconcile_deployment(store: &Store, dep_name: &str) {
+    reconcile_deployment_with_backoff(store, dep_name, None);
+}
+
+pub fn reconcile_deployment_with_backoff(
+    store: &Store,
+    dep_name: &str,
+    backoff: Option<&FailureBackoff>,
+) {
     let Some(dep) = store.get_deployment(dep_name) else {
         // Deployment deleted: garbage-collect owned pods.
         for pod in store.list_pods() {
@@ -15,35 +76,62 @@ pub fn reconcile_deployment(store: &Store, dep_name: &str) {
                 let _ = store.delete_pod(&pod.meta.name);
             }
         }
+        if let Some(b) = backoff {
+            b.clear(dep_name);
+        }
         return;
     };
 
-    let mut owned: Vec<Pod> = store
+    let all_owned: Vec<Pod> = store
         .list_pods()
         .into_iter()
-        .filter(|p| p.meta.owner_deployment.as_deref() == Some(dep_name) && p.status.phase.is_active())
+        .filter(|p| p.meta.owner_deployment.as_deref() == Some(dep_name))
         .collect();
-    owned.sort_by(|a, b| a.meta.created_at_ms.cmp(&b.meta.created_at_ms));
+
+    let now = now_millis();
+
+    if let Some(b) = backoff {
+        if all_owned.iter().any(|p| p.status.phase == PodPhase::Running) {
+            b.record_healthy(dep_name);
+        } else if let Some(max_failed_rev) = all_owned
+            .iter()
+            .filter(|p| p.status.phase == PodPhase::Failed)
+            .map(|p| p.meta.revision)
+            .max()
+        {
+            b.record_failure(dep_name, max_failed_rev, now);
+        }
+    }
+
+    let mut active: Vec<Pod> = all_owned
+        .iter()
+        .filter(|p| p.status.phase.is_active())
+        .cloned()
+        .collect();
+    active.sort_by(|a, b| a.meta.created_at_ms.cmp(&b.meta.created_at_ms));
 
     let desired = dep.replicas as usize;
-    let current = owned.len();
+    let current = active.len();
 
     if current < desired {
-        let to_create = desired - current;
-        for _ in 0..to_create {
-            let suffix = &Uuid::new_v4().to_string()[..8];
-            let mut pod = Pod::new(format!("{dep_name}-{suffix}"), dep.template.clone());
-            pod.meta.owner_deployment = Some(dep_name.to_string());
-            for (k, v) in &dep.meta.labels {
-                pod.meta.labels.insert(k.clone(), v.clone());
-            }
-            if let Err(e) = store.put_pod(pod) {
-                warn!(deployment = %dep_name, error = %e, "failed to create pod");
+        let allowed = backoff.map(|b| b.can_create(dep_name, now)).unwrap_or(true);
+        if allowed {
+            let to_create = desired - current;
+            for _ in 0..to_create {
+                let suffix = &Uuid::new_v4().to_string()[..8];
+                let mut pod = Pod::new(format!("{dep_name}-{suffix}"), dep.template.clone());
+                pod.meta.owner_deployment = Some(dep_name.to_string());
+                for (k, v) in &dep.meta.labels {
+                    pod.meta.labels.insert(k.clone(), v.clone());
+                }
+                if let Err(e) = store.put_pod(pod) {
+                    warn!(deployment = %dep_name, error = %e, "failed to create pod");
+                }
             }
         }
     } else if current > desired {
         let to_delete = current - desired;
-        for pod in owned.into_iter().rev().take(to_delete) {
+        for pod in active.into_iter().rev().take(to_delete) {
             if let Err(e) = store.delete_pod(&pod.meta.name) {
                 warn!(deployment = %dep_name, pod = %pod.meta.name, error = %e, "failed to delete pod");
             }
@@ -64,7 +152,7 @@ pub fn reconcile_deployment(store: &Store, dep_name: &str) {
             .count() as u32,
         ready_replicas: updated_owned
             .iter()
-            .filter(|p| p.status.phase == PodPhase::Running)
+            .filter(|p| p.status.phase == PodPhase::Running && p.status.ready)
             .count() as u32,
         pending_replicas: updated_owned
             .iter()
@@ -81,34 +169,43 @@ pub fn reconcile_deployment(store: &Store, dep_name: &str) {
     });
 }
 
-pub fn reconcile_all_deployments(store: &Store) {
+pub fn reconcile_all_deployments(store: &Store, backoff: Option<&FailureBackoff>) {
     for dep in store.list_deployments() {
-        reconcile_deployment(store, &dep.meta.name);
+        reconcile_deployment_with_backoff(store, &dep.meta.name, backoff);
     }
 }
 
-/// Event-driven Deployment controller.
+/// Event-driven Deployment controller with exponential failure backoff.
 pub async fn run_deployment_controller(store: Store) {
+    let backoff = FailureBackoff::default();
     let (_replay, mut rx) = store.watch_from(store.current_revision());
-    reconcile_all_deployments(&store);
+    reconcile_all_deployments(&store, Some(&backoff));
+
+    // Periodic tick so backed-off deployments retry once their timer expires.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
-        match rx.recv().await {
-            Ok(ev) => match ev.object {
-                ResourceObject::Deployment(d) => {
-                    reconcile_deployment(&store, &d.meta.name);
-                }
-                ResourceObject::Pod(p) => {
-                    if let Some(owner) = p.meta.owner_deployment {
-                        reconcile_deployment(&store, &owner);
-                    }
-                }
-                ResourceObject::Node(_) => {}
-            },
-            Err(RecvError::Lagged(_)) => {
-                reconcile_all_deployments(&store);
+        tokio::select! {
+            _ = tick.tick() => {
+                reconcile_all_deployments(&store, Some(&backoff));
             }
-            Err(RecvError::Closed) => break,
+            ev = rx.recv() => match ev {
+                Ok(ev) => match ev.object {
+                    ResourceObject::Deployment(d) => {
+                        reconcile_deployment_with_backoff(&store, &d.meta.name, Some(&backoff));
+                    }
+                    ResourceObject::Pod(p) => {
+                        if let Some(owner) = p.meta.owner_deployment {
+                            reconcile_deployment_with_backoff(&store, &owner, Some(&backoff));
+                        }
+                    }
+                    ResourceObject::Node(_) | ResourceObject::Service(_) => {}
+                },
+                Err(RecvError::Lagged(_)) => {
+                    reconcile_all_deployments(&store, Some(&backoff));
+                }
+                Err(RecvError::Closed) => break,
+            }
         }
     }
 }
@@ -119,7 +216,9 @@ pub fn check_node_leases_once(store: &Store, lease_timeout_ms: u64) -> usize {
     let mut evicted_pods = 0usize;
 
     for mut node in store.list_nodes() {
-        if node.state == NodeState::Ready && now.saturating_sub(node.last_heartbeat_ms) > lease_timeout_ms {
+        if node.state == NodeState::Ready
+            && now.saturating_sub(node.last_heartbeat_ms) > lease_timeout_ms
+        {
             warn!(node = %node.meta.name, "node lease expired; marking NotReady");
             node.state = NodeState::NotReady;
             let _ = store.put_node(node.clone());
@@ -129,8 +228,11 @@ pub fn check_node_leases_once(store: &Store, lease_timeout_ms: u64) -> usize {
                     if let Ok(Some(_)) = store.update_pod(&pod.meta.name, |p| {
                         p.status.node_name = None;
                         p.status.container_id = None;
+                        p.status.pod_ip = None;
+                        p.status.ready = false;
                         p.status.phase = PodPhase::Pending;
-                        p.status.message = Some(format!("rescheduled from expired node {}", node.meta.name));
+                        p.status.message =
+                            Some(format!("rescheduled from expired node {}", node.meta.name));
                         p.status.updated_at_ms = now;
                         true
                     }) {
@@ -146,11 +248,42 @@ pub fn check_node_leases_once(store: &Store, lease_timeout_ms: u64) -> usize {
 }
 
 /// Periodic node lease monitor.
-pub async fn run_node_lease_controller(store: Store, lease_timeout: Duration, check_interval: Duration) {
+pub async fn run_node_lease_controller(
+    store: Store,
+    lease_timeout: Duration,
+    check_interval: Duration,
+) {
     let timeout_ms = lease_timeout.as_millis() as u64;
     let mut ticker = tokio::time::interval(check_interval);
     loop {
         ticker.tick().await;
         let _ = check_node_leases_once(&store, timeout_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_backoff_exponential_and_reset() {
+        let backoff = FailureBackoff::default();
+        assert!(backoff.can_create("web", 0));
+
+        backoff.record_failure("web", 1, 1_000);
+        assert!(!backoff.can_create("web", 1_500));
+        assert!(backoff.can_create("web", 2_000));
+
+        // Same revision is ignored (idempotent).
+        backoff.record_failure("web", 1, 2_000);
+        assert!(backoff.can_create("web", 2_000));
+
+        // Second failure backs off 2s.
+        backoff.record_failure("web", 2, 2_000);
+        assert!(!backoff.can_create("web", 3_500));
+        assert!(backoff.can_create("web", 4_000));
+
+        backoff.record_healthy("web");
+        assert!(backoff.can_create("web", 0));
     }
 }

@@ -855,6 +855,7 @@ dependencies = [
  "futures-util",
  "krs-core",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
@@ -869,7 +870,6 @@ dependencies = [
  "clap",
  "futures-util",
  "krs-core",
- "krs-runtime",
  "krs-store",
  "parking_lot",
  "serde",
@@ -886,8 +886,6 @@ name = "krs-core"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
- "serde_yaml",
  "thiserror",
  "uuid",
 ]
@@ -902,7 +900,6 @@ dependencies = [
  "nucleus-core",
  "parking_lot",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -910,14 +907,12 @@ dependencies = [
 name = "krs-store"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "krs-core",
  "parking_lot",
  "redb",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1065,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "nucleus-api"
 version = "0.5.0"
-source = "git+https://github.com/sumant1122/Nucleus?branch=main#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
+source = "git+https://github.com/sumant1122/Nucleus?rev=a6c0065c#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1077,7 +1072,7 @@ dependencies = [
 [[package]]
 name = "nucleus-core"
 version = "0.5.0"
-source = "git+https://github.com/sumant1122/Nucleus?branch=main#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
+source = "git+https://github.com/sumant1122/Nucleus?rev=a6c0065c#a6c0065cd671aefb6036ca03c2e77dee4c0149dc"
 dependencies = [
  "anyhow",
  "caps",

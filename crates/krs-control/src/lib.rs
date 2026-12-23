@@ -3,6 +3,7 @@ pub mod api;
 pub mod controller;
 pub mod protocol;
 pub mod scheduler;
+pub mod service_proxy;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -77,14 +78,17 @@ pub async fn start_control_plane(
         store.clone(),
         hub.clone(),
     )));
+    tasks.push(tokio::spawn(service_proxy::run_service_proxy(
+        store.clone(),
+    )));
     tasks.push(tokio::spawn(serve_agents(
         agent_listener,
         store.clone(),
-        hub,
+        hub.clone(),
         cfg.heartbeat_interval.as_millis() as u64,
     )));
 
-    let router = build_router(store.clone());
+    let router = build_router(store.clone(), hub);
     tasks.push(tokio::spawn(async move {
         if let Err(e) = axum::serve(http_listener, router).await {
             tracing::error!(error = %e, "HTTP API server exited");

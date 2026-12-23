@@ -123,7 +123,7 @@ pub async fn run_scheduler(store: Store) {
                         p.status.phase == PodPhase::Pending && p.status.node_name.is_none()
                     }
                     ResourceObject::Node(n) => n.state == NodeState::Ready,
-                    ResourceObject::Deployment(_) => false,
+                    ResourceObject::Deployment(_) | ResourceObject::Service(_) => false,
                 };
                 if should_run {
                     let _ = schedule_pending_once(&store);
